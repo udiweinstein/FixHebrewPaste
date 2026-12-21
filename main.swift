@@ -14,7 +14,6 @@
 import Cocoa
 import Carbon
 import ServiceManagement
-import Vision
 
 // MARK: - סיווג כיווניות
 
@@ -492,242 +491,6 @@ enum PlainFixer {
     }
 }
 
-// MARK: - OCR (זיהוי טקסט בתמונה — Apple Vision, מקומי לגמרי)
-
-enum OCR {
-    enum Failure: Error { case noImage, noText }
-
-    /// השפות שהזיהוי תומך בהן במערכת הזו
-    static func supportedLanguages(for req: VNRecognizeTextRequest = VNRecognizeTextRequest()) -> [String] {
-        req.recognitionLevel = .accurate
-        if #available(macOS 12.0, *) {
-            return (try? req.supportedRecognitionLanguages()) ?? []
-        }
-        return (try? VNRecognizeTextRequest.supportedRecognitionLanguages(
-            for: .accurate, revision: VNRecognizeTextRequestRevision2)) ?? []
-    }
-
-    static let hebrewHelp =
-        "זיהוי עברית דורש את מנוע ה-OCR החינמי Tesseract (ה-OCR המובנה של macOS לא תומך בעברית).\n" +
-        "להתקנה, הרץ ב-Terminal:\n\nbrew install tesseract tesseract-lang\n\n" +
-        "(נדרש Homebrew: brew.sh). אחרי ההתקנה FixHebrewPaste ישתמש בו אוטומטית."
-
-    static var supportsHebrew: Bool {
-        supportedLanguages().contains { $0.lowercased().hasPrefix("he") || $0.lowercased().hasPrefix("iw") }
-    }
-
-    /// תמונה מהלוח: צילום מסך / תמונה שהועתקה, או קובץ תמונה שהועתק מ-Finder
-    static func imageFromPasteboard(_ pb: NSPasteboard) -> CGImage? {
-        if let urls = pb.readObjects(forClasses: [NSURL.self],
-                                     options: [.urlReadingFileURLsOnly: true,
-                                               .urlReadingContentsConformToTypes: ["public.image"]]) as? [URL],
-           let url = urls.first,
-           let img = NSImage(contentsOf: url),
-           let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-            return cg
-        }
-        if let img = NSImage(pasteboard: pb),
-           let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-            return cg
-        }
-        return nil
-    }
-
-    enum Engine: String { case tesseract = "Tesseract", vision = "Apple Vision" }
-
-    /// מזהה טקסט ומחזיר אותו כטקסט רגיל. עברית דורשת Tesseract (Apple Vision לא תומך בעברית).
-    static func recognize(_ image: CGImage) throws -> (text: String, engine: Engine) {
-        if let tess = tesseractPath(), tesseractLanguages(tess).contains("heb") {
-            return (try recognizeWithTesseract(image, binary: tess), .tesseract)
-        }
-        return (try recognizeWithVision(image), .vision)
-    }
-
-    // MARK: Tesseract (אם מותקן: brew install tesseract tesseract-lang)
-
-    static func tesseractPath() -> String? {
-        ["/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract", "/opt/local/bin/tesseract"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
-
-    /// Hebrew OCR זמין במחשב הזה?
-    static var hebrewAvailable: Bool {
-        if let t = tesseractPath(), tesseractLanguages(t).contains("heb") { return true }
-        return supportsHebrew
-    }
-
-    private static func run(_ binary: String, _ args: [String]) -> (status: Int32, out: Data) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: binary)
-        p.arguments = args
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return (-1, Data()) }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return (p.terminationStatus, data)
-    }
-
-    static func tesseractLanguages(_ binary: String) -> [String] {
-        let r = run(binary, ["--list-langs"])
-        return String(decoding: r.out, as: UTF8.self)
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && !$0.hasPrefix("List of") }
-    }
-
-    /// מגדיל תמונות קטנות פי 2 — Tesseract מדויק יותר בטקסט גדול
-    private static func upscaled(_ image: CGImage) -> CGImage {
-        guard image.width < 2000 else { return image }
-        let w = image.width * 2, h = image.height * 2
-        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return image }
-        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-        ctx.interpolationQuality = .high
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        return ctx.makeImage() ?? image
-    }
-
-    static func recognizeWithTesseract(_ image: CGImage, binary: String) throws -> String {
-        let rep = NSBitmapImageRep(cgImage: upscaled(image))
-        guard let png = rep.representation(using: .png, properties: [:]) else { throw Failure.noImage }
-        let file = FileManager.default.temporaryDirectory
-            .appendingPathComponent("fixhebrewpaste-ocr-\(UUID().uuidString).png")
-        try png.write(to: file)
-        defer { try? FileManager.default.removeItem(at: file) }
-
-        let langs = tesseractLanguages(binary).contains("eng") ? "heb+eng" : "heb"
-        let r = run(binary, [file.path, "stdout", "-l", langs, "--psm", "3", "tsv"])
-        guard r.status == 0 else { throw Failure.noText }
-        let text = textFromTSV(String(decoding: r.out, as: UTF8.self))
-        guard !text.isEmpty else { throw Failure.noText }
-        return text
-    }
-
-    private static func isBidiControl(_ s: Unicode.Scalar) -> Bool {
-        let v = s.value
-        return v == 0x200E || v == 0x200F || v == 0x061C || (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v)
-    }
-
-    /// בונה טקסט בסדר לוגי ממיקומי המילים (לא סומך על ניחוש הכיוון של Tesseract),
-    /// ומסיר את סימני הכיוון הנסתרים שהוא מוסיף.
-    static func textFromTSV(_ tsv: String) -> String {
-        struct Word { let x: Int; let text: String }
-        var lines: [(key: String, block: String, words: [Word])] = []
-        for row in tsv.components(separatedBy: "\n").dropFirst() {
-            let c = row.components(separatedBy: "\t")
-            guard c.count >= 12, c[0] == "5", let x = Int(c[6]) else { continue }
-            let word = String(String.UnicodeScalarView(c[11...].joined(separator: " ").unicodeScalars.filter { !isBidiControl($0) }))
-                .trimmingCharacters(in: .whitespaces)
-            guard !word.isEmpty else { continue }
-            let key = "\(c[2]).\(c[3]).\(c[4])"
-            if lines.last?.key == key {
-                lines[lines.count - 1].words.append(Word(x: x, text: word))
-            } else {
-                lines.append((key, c[2], [Word(x: x, text: word)]))
-            }
-        }
-
-        func hebrew(_ w: String) -> Int { w.unicodeScalars.filter(Bidi.isRTL).count }
-        func latin(_ w: String) -> Int { w.unicodeScalars.filter { $0.properties.isAlphabetic && !Bidi.isRTL($0) }.count }
-
-        var out: [String] = []
-        var lastBlock: String? = nil
-        for line in lines {
-            if let b = lastBlock, b != line.block { out.append("") }
-            lastBlock = line.block
-            let all = line.words.map { $0.text }.joined()
-            // שורה עם עברית משמעותית היא שורה עברית, גם אם יש בה יותר אותיות באנגלית
-            let rtl = hebrew(all) > 0 && hebrew(all) * 2 >= latin(all)
-            // מילים בסדר הקריאה של השורה (מימין לשמאל בשורה עברית)
-            let ordered = line.words.sorted { rtl ? $0.x > $1.x : $0.x < $1.x }
-            // רצפים בכיוון ההפוך (אנגלית בתוך עברית / עברית בתוך אנגלית) — מחזירים לסדר שלהם
-            func isForeign(_ t: String) -> Bool { rtl ? (hebrew(t) == 0 && latin(t) > 0) : hebrew(t) > 0 }
-            func isNeutral(_ t: String) -> Bool { hebrew(t) == 0 && latin(t) == 0 }   // מספרים, סימנים
-            var result: [String] = []
-            var run: [String] = []
-            for (k, w) in ordered.enumerated() {
-                var foreign = isForeign(w.text)
-                if isNeutral(w.text) {
-                    // מספר שצמוד לרצף זר ("Windows 95, 98") שייך לרצף
-                    let next = ordered[(k + 1)...].first { !isNeutral($0.text) }
-                    foreign = next.map { isForeign($0.text) } ?? false
-                }
-                if foreign {
-                    run.append(w.text)
-                } else {
-                    result += run.reversed(); run = []
-                    result.append(w.text)
-                }
-            }
-            result += run.reversed()
-            out.append(result.joined(separator: " "))
-        }
-        return out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    // MARK: Apple Vision (מובנה; בלי עברית)
-
-    static func recognizeWithVision(_ image: CGImage) throws -> String {
-        let req = VNRecognizeTextRequest()
-        req.recognitionLevel = .accurate
-        req.usesLanguageCorrection = true
-        let supported = supportedLanguages(for: req)
-        // עברית קודם, כדי שתקבל עדיפות; אחריה אנגלית
-        let hebrew = supported.filter { $0.lowercased().hasPrefix("he") || $0.lowercased().hasPrefix("iw") }
-        let english = supported.filter { $0.lowercased().hasPrefix("en") }
-        if !(hebrew + english).isEmpty { req.recognitionLanguages = hebrew + english }
-
-        try VNImageRequestHandler(cgImage: image, options: [:]).perform([req])
-        let obs = (req.results ?? []).compactMap { o -> (CGRect, String)? in
-            guard let s = o.topCandidates(1).first?.string, !s.isEmpty else { return nil }
-            return (o.boundingBox, s)
-        }
-        guard !obs.isEmpty else { throw Failure.noText }
-
-        // קיבוץ לשורות לפי גובה (בקואורדינטות של Vision, y=0 בתחתית)
-        let sorted = obs.sorted { $0.0.midY > $1.0.midY }
-        var lines: [[(CGRect, String)]] = []
-        for o in sorted {
-            if let last = lines.last?.first, abs(last.0.midY - o.0.midY) < max(last.0.height, o.0.height) * 0.5 {
-                lines[lines.count - 1].append(o)
-            } else {
-                lines.append([o])
-            }
-        }
-        return lines.map { line -> String in
-            let rtl = line.map { $0.1 }.joined().unicodeScalars.filter(Bidi.isRTL).count
-                    > line.map { $0.1 }.joined().unicodeScalars.filter { $0.properties.isAlphabetic && !Bidi.isRTL($0) }.count
-            let ordered = line.sorted { rtl ? $0.0.minX > $1.0.minX : $0.0.minX < $1.0.minX }
-            return ordered.map { $0.1 }.joined(separator: " ")
-        }.joined(separator: "\n")
-    }
-
-    /// מצייר טקסט לתמונה (לבדיקה עצמית)
-    static func renderTestImage(_ text: String) -> CGImage? {
-        let attr = NSAttributedString(string: text, attributes: [
-            .font: NSFont.systemFont(ofSize: 44),
-            .foregroundColor: NSColor.black,
-        ])
-        let size = attr.boundingRect(with: NSSize(width: 2000, height: 2000), options: [.usesLineFragmentOrigin]).size
-        let w = Int(size.width) + 80, h = Int(size.height) + 80
-        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8,
-                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-              let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = ctx
-        NSColor.white.setFill()
-        NSRect(x: 0, y: 0, width: w, height: h).fill()
-        attr.draw(with: NSRect(x: 40, y: 40, width: size.width + 1, height: size.height + 1), options: [.usesLineFragmentOrigin])
-        NSGraphicsContext.restoreGraphicsState()
-        return rep.cgImage
-    }
-}
-
 // MARK: - גרסה
 
 enum AppInfo {
@@ -840,33 +603,6 @@ if cliArgs.contains("--check-update") {
     Updates.fetchFromPageForTest { print("page fallback: \($0)"); done2.signal() }
     done2.wait()
     print("compare self-test: \(Updates.isNewer("1.10.0", than: "1.9.2")) \(Updates.isNewer("1.2.0", than: "1.2")) \(Updates.isNewer("v2.0", than: "1.9.9"))")
-    exit(0)
-}
-if cliArgs.contains("--ocr-selftest") {
-    // מדפיס את שפות ה-OCR הנתמכות ומריץ OCR על תמונה עם עברית ואנגלית
-    print("OCR languages: \(OCR.supportedLanguages().joined(separator: ", "))")
-    print("Hebrew in Apple Vision: \(OCR.supportsHebrew)")
-    if let t = OCR.tesseractPath() {
-        print("Tesseract: \(t) — languages: \(OCR.tesseractLanguages(t).joined(separator: ", "))")
-    } else {
-        print("Tesseract: not installed")
-    }
-    let sample = "שלום עולם, זו בדיקה של OCR\nHello World 2026\nהפרויקט ב-GitHub הוא JS Paint\nגרסאות Windows 95, 98 ו-XP"
-    guard let img = OCR.renderTestImage(sample) else { print("render failed"); exit(1) }
-    do {
-        let r = try OCR.recognize(img)
-        print("OCR engine: \(r.engine.rawValue)\nOCR result:\n\(r.text)")
-    } catch {
-        print("OCR error: \(error)")
-        exit(1)
-    }
-    exit(0)
-}
-if let i = cliArgs.firstIndex(of: "--cli-ocr"), i + 1 < cliArgs.count {
-    guard let img = NSImage(contentsOfFile: cliArgs[i + 1])?.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-        print("cannot read image"); exit(1)
-    }
-    print((try? OCR.recognize(img).text) ?? "")
     exit(0)
 }
 if cliArgs.contains("--cli-html") || cliArgs.contains("--cli-text") || cliArgs.contains("--cli-rtf") {
@@ -990,12 +726,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pasteItem = NSMenuItem(title: "תקן והדבק", action: #selector(fixAndPasteAction), keyEquivalent: "v")
         pasteItem.keyEquivalentModifierMask = [.control, .option, .command]
         pasteItem.target = self
-        let ocrItem = NSMenuItem(title: "OCR: תמונה בלוח ← טקסט רגיל", action: #selector(ocrClipboardAction), keyEquivalent: "o")
-        ocrItem.keyEquivalentModifierMask = [.control, .option]
-        ocrItem.target = self
         menu.addItem(fixItem)
         menu.addItem(pasteItem)
-        menu.addItem(ocrItem)
         menu.addItem(.separator())
 
         let header = NSMenuItem(title: "פורמט ההדבקה:", action: nil, keyEquivalent: "")
@@ -1096,9 +828,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         flashIcon()
     }
 
+    /// true אם בלוח יש קבצים (העתקה מ-Finder) – אסור לדרוס אותם בטקסט
+    private func clipboardHasFiles(_ pb: NSPasteboard) -> Bool {
+        let types = pb.types ?? []
+        return types.contains(.fileURL) || types.contains(NSPasteboard.PasteboardType("NSFilenamesPboardType"))
+    }
+
     @discardableResult
     private func fixClipboard() -> Bool {
         let pb = NSPasteboard.general
+        if clipboardHasFiles(pb) { return false }
         let html = pb.string(forType: .html)
         let plain = pb.string(forType: .string) ?? ""
         if let h = html, h.contains(HTMLFixer.marker) { return true }   // כבר תוקן
@@ -1115,6 +854,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard pb.changeCount != lastChangeCount else { return }
         lastChangeCount = pb.changeCount
         guard autoMode else { return }
+        if clipboardHasFiles(pb) { return }   // קבצים מ-Finder – לא נוגעים
         let html = pb.string(forType: .html)
         if let h = html, h.contains(HTMLFixer.marker) { return }
         let plain = pb.string(forType: .string) ?? ""
@@ -1131,46 +871,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func fixClipboardAction() { fixClipboard() }
-
-    // MARK: OCR מהלוח
-
-    private var ocrRunning = false
-
-    @objc func ocrClipboardAction() {
-        guard !ocrRunning else { return }
-        let pb = NSPasteboard.general
-        guard let image = OCR.imageFromPasteboard(pb) else {
-            showMessage("אין תמונה בלוח",
-                        "העתק קודם תמונה או צילום מסך ללוח (למשל ⌃⇧⌘4), ואז הפעל OCR שוב.")
-            return
-        }
-        ocrRunning = true
-        statusItem.button?.title = "…"
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { try OCR.recognize(image) }
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.ocrRunning = false
-                self.statusItem.button?.title = self.baseTitle
-                switch result {
-                case .success(let r):
-                    pb.clearContents()
-                    pb.setString(r.text, forType: .string)
-                    self.lastChangeCount = pb.changeCount   // שהתיקון האוטומטי לא ימיר אותו ל-HTML
-                    self.flashIcon()
-                    if r.engine == .vision && !OCR.supportsHebrew
-                        && !UserDefaults.standard.bool(forKey: "warnedNoHebrewOCR") {
-                        UserDefaults.standard.set(true, forKey: "warnedNoHebrewOCR")
-                        self.showMessage("הטקסט הועתק — אבל בלי תמיכה בעברית",
-                                         OCR.hebrewHelp + "\n\nטקסט באנגלית מזוהה גם בלי זה. ההודעה הזו לא תוצג שוב.")
-                    }
-                case .failure:
-                    let hint = OCR.hebrewAvailable ? "" : "\n\n" + OCR.hebrewHelp
-                    self.showMessage("לא נמצא טקסט בתמונה", "נסה תמונה חדה יותר או צילום מסך של אזור קטן יותר." + hint)
-                }
-            }
-        }
-    }
 
     private func showMessage(_ title: String, _ text: String) {
         NSSound.beep()
@@ -1252,8 +952,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let body: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11),
                                                    .foregroundColor: NSColor.labelColor]
         credits.append(NSAttributedString(string:
-            "תיקון טקסט עברית/אנגלית להדבקה ב-PowerPoint, ו-OCR מהלוח.\n\n" +
-            "⌃⌥V  תקן את הלוח\n⌃⌥⌘V  תקן והדבק\n⌃⌥O  OCR מהלוח\n\n",
+            "תיקון טקסט עברית/אנגלית להדבקה ב-PowerPoint.\n\n" +
+            "⌃⌥V  תקן את הלוח\n⌃⌥⌘V  תקן והדבק\n\n",
             attributes: body))
         var link = body
         link[.link] = URL(string: AppInfo.repoURL)!
@@ -1288,7 +988,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch id {
         case 1: fixClipboardAction()
         case 2: fixAndPasteAction()
-        case 5: ocrClipboardAction()
         default: break
         }
     }
@@ -1308,7 +1007,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         _ = registerKey(id: 1, keyCode: kVK_ANSI_V, mods: controlKey | optionKey)            // ⌃⌥V  — תקן את הלוח
         _ = registerKey(id: 2, keyCode: kVK_ANSI_V, mods: controlKey | optionKey | cmdKey)   // ⌃⌥⌘V — תקן והדבק
-        _ = registerKey(id: 5, keyCode: kVK_ANSI_O, mods: controlKey | optionKey)            // ⌃⌥O  — OCR מהלוח
     }
 
     private func registerKey(id: UInt32, keyCode: Int, mods: Int) -> EventHotKeyRef? {
